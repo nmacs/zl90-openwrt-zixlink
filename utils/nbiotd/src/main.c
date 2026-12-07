@@ -108,6 +108,7 @@ static void cfg_defaults(void)
 	cfg.sock_id = 0;
 	cfg.chunk = 128;
 	cfg.allow_at = 1;
+	cfg.at_log = 1;
 	cfg.pdp_cid = 0;
 	cfg.port = 9600;
 	cfg.lport = 5000;
@@ -194,6 +195,7 @@ static void cfg_load(void)
 		UI(cfg.poll_ms, "poll_ms");
 		UI(cfg.allow_at, "allow_at");
 		UI(cfg.pdp_cid, "pdp_cid");
+		UI(cfg.at_log, "at_log");
 	}
 
 	s = uci_lookup_section(uc, upkg, cfg.profile);
@@ -1339,48 +1341,51 @@ static const struct blobmsg_policy at_pol[__AT_MAX] = {
 	[AT_TMO] = {"timeout", BLOBMSG_TYPE_INT32}};
 
 static int ub_at(struct ubus_context *c, struct ubus_object *o,
-				 struct ubus_request_data *r, const char *m,
-				 struct blob_attr *msg)
+		 struct ubus_request_data *r, const char *m, struct blob_attr *msg)
 {
 	struct blob_attr *tb[__AT_MAX];
 
 	blobmsg_parse(at_pol, __AT_MAX, tb, blob_data(msg), blob_len(msg));
+
 	if (!cfg.allow_at) {
+		ERR("at: denied (allow_at=0 in hardware section)");
 		return UBUS_STATUS_PERMISSION_DENIED;
 	}
 	if (!tb[AT_CMD]) {
+		ERR("at: 'cmd' parameter missing or not a string");
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	}
 
 	const char *cmd = blobmsg_get_string(tb[AT_CMD]);
 	if (!*cmd || strlen(cmd) > 180) {
+		ERR("at: bad command length");
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	}
 
 	modem_open();
 	if (S.mfd < 0) {
+		ERR("at: cannot open %s", cfg.dev);
 		return UBUS_STATUS_NOT_FOUND;
 	}
 	if (cfg.transparent && S.sock_up) {
-		return UBUS_STATUS_PERMISSION_DENIED; /* leave transparent mode first */
+		ERR("at: blocked in transparent mode");
+		return UBUS_STATUS_PERMISSION_DENIED;
 	}
 
 	int tmo = tb[AT_TMO] ? (int)blobmsg_get_u32(tb[AT_TMO]) : 5000;
-	if (tmo < 500) {
-		tmo = 500;
-	}
-	if (tmo > 60000) {
-		tmo = 60000;
-	}
+	if (tmo < 500) tmo = 500;
+	if (tmo > 60000) tmo = 60000;
 
 	struct at_rpc *x = calloc(1, sizeof *x);
-	if (!x) {
+	if (!x)
 		return UBUS_STATUS_UNKNOWN_ERROR;
-	}
+
+	INF("at console: '%s' (timeout %d ms)", cmd, tmo);
+
 	x->ctx = c;
 	ubus_defer_request(c, r, &x->req);
 	at_cmd(at_rpc_done, x, tmo, "%s", cmd);
-	return UBUS_STATUS_OK; /* reply is sent later from at_rpc_done */
+	return UBUS_STATUS_OK;   /* reply is sent later from at_rpc_done */
 }
 
 /* ------------------------------------------------------------------ */
@@ -1545,6 +1550,7 @@ static int ub_status(struct ubus_context *c, struct ubus_object *o,
 	blobmsg_add_u32(&b, "pdp_cid", cfg.pdp_cid);
 	kv(&b, "send_mode", cfg.send_mode);
 	kv(&b, "recv_mode", cfg.recv_mode);
+	blobmsg_add_u32(&b, "at_log", cfg.at_log);
 	blobmsg_close_table(&b, t);
 
 	t = blobmsg_open_table(&b, "modem");

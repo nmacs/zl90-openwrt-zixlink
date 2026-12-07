@@ -338,23 +338,48 @@ static void req_free(struct atreq *r)
 
 static void at_start(void);
 
+/* Commands polled periodically: their bodies are just noise in the log */
+static int at_quiet(const char *cmd)
+{
+	static const char *const noise[] = {
+		"AT", "AT+CESQ", "AT+CSQ", "AT+NUESTATS", "AT+CBC", "AT+CEREG?", NULL
+	};
+
+	for (int i = 0; noise[i]; i++)
+		if (!strcmp(cmd, noise[i]))
+			return 1;
+	return 0;
+}
+
 static void at_finish(int ok)
 {
 	struct atreq *r = cur;
-	if (!r) {
+	if (!r)
 		return;
-	}
 
 	uloop_timeout_cancel(&r->to);
 	cur = NULL;
 
-	/* Make every command outcome visible in the status log */
-	INF("<< %s => %s", r->cmd,
-		ok == 1 ? "OK" : (ok == 0 ? "ERROR" : "TIMEOUT"));
-
-	if (r->cb) {
-		r->cb(ok, r->resp, r->n, r->priv);
+	/* Response body first, outcome last (so it is never truncated away) */
+	if (cfg.at_log >= 2 || (cfg.at_log == 1 && !at_quiet(r->cmd))) {
+		int lim = (r->n < AT_LOG_LINES) ? r->n : AT_LOG_LINES;
+		for (int i = 0; i < lim; i++)
+			INF("<< %s", r->resp[i]);
+		if (r->n > lim)
+			INF("<< ... %d more line(s)", r->n - lim);
 	}
+
+	{
+		char sc[80];
+		if (strlen(r->cmd) > sizeof(sc) - 4)
+			snprintf(sc, sizeof sc, "%.70s...", r->cmd);
+		else
+			snprintf(sc, sizeof sc, "%s", r->cmd);
+		INF("<< %s (%s)", ok == 1 ? "OK" : (ok == 0 ? "ERROR" : "TIMEOUT"), sc);
+	}
+
+	if (r->cb)
+		r->cb(ok, r->resp, r->n, r->priv);
 	req_free(r);
 	at_start();
 }
@@ -362,7 +387,7 @@ static void at_finish(int ok)
 static void to_cb(struct uloop_timeout *t)
 {
 	struct atreq *r = container_of(t, struct atreq, to);
-	ERR("AT timeout: %s", r->cmd);
+	/* outcome is logged by at_finish() */
 	at_finish(-1);
 }
 
@@ -459,17 +484,17 @@ void at_flush(void)
 		struct atreq *r = cur;
 		uloop_timeout_cancel(&r->to);
 		cur = NULL;
-		if (r->cb) {
+		DBG("<< FLUSHED (%s)", r->cmd);
+		if (r->cb)
 			r->cb(-1, NULL, 0, r->priv);
-		}
 		req_free(r);
 	}
 	while (!list_empty(&q)) {
 		struct atreq *r = list_first_entry(&q, struct atreq, list);
 		list_del(&r->list);
-		if (r->cb) {
+		DBG("<< FLUSHED (%s)", r->cmd);
+		if (r->cb)
 			r->cb(-1, NULL, 0, r->priv);
-		}
 		req_free(r);
 	}
 	free(raw);
@@ -539,10 +564,9 @@ static char *unquote(char *v)
 static int urc(const char *l)
 {
 	/* Module dropped received data: stream integrity lost, force reconnect */
-	if (cfg.recv_hex_pfx[0] &&
-		!strncmp(l, cfg.recv_hex_pfx, strlen(cfg.recv_hex_pfx)) &&
-		strstr(l, "memory full")) {
-		ERR("module dropped RX data: %s", l);
+	if (cfg.recv_hex_pfx[0] && !strncmp(l, cfg.recv_hex_pfx, strlen(cfg.recv_hex_pfx)) &&
+	    strstr(l, "memory full")) {
+		ERR("modem dropped RX data: %s", l);
 		link_down("module rx buffer overflow (data lost)");
 		return 1;
 	}
@@ -552,10 +576,9 @@ static int urc(const char *l)
 		int fd = atoi(l + 8);
 		const char *c = strchr(l + 8, ',');
 		int e = c ? atoi(c + 1) : 0;
-		if (S.fd >= 0 && fd != S.fd) {
+		if (S.fd >= 0 && fd != S.fd)
 			return 1;
-		}
-		if (e == 11 || e == 115) { /* EAGAIN / EINPROGRESS: informational */
+		if (e == 11 || e == 115) {   /* EAGAIN / EINPROGRESS: informational */
 			DBG("socket fd %d errno %d (info)", fd, e);
 			return 1;
 		}
@@ -579,23 +602,25 @@ static int urc(const char *l)
 	}
 
 	/* Hex payload inside a URC: +SKTRECV:<fd>,<len>,"<hex>" */
-	if (cfg.recv_hex_pfx[0] &&
-		!strncmp(l, cfg.recv_hex_pfx, strlen(cfg.recv_hex_pfx))) {
+	if (cfg.recv_hex_pfx[0] && !strncmp(l, cfg.recv_hex_pfx, strlen(cfg.recv_hex_pfx))) {
 		char b[AT_LINE_MAX];
 		snprintf(b, sizeof b, "%s", l + strlen(cfg.recv_hex_pfx));
 		char *f[16] = {0};
 		int nf = split_csv(b, f, 16);
-		if (nf > 0 && S.fd >= 0 && atoi(f[0]) != S.fd) {
+		if (nf > 0 && S.fd >= 0 && atoi(f[0]) != S.fd)
 			return 1;
-		}
 		int idx = (cfg.recv_hex_field < 0) ? nf - 1 : cfg.recv_hex_field;
 		if (idx >= 0 && idx < nf) {
+			char *hx = unquote(f[idx]);
 			uint8_t d[AT_CHUNK_MAX];
-			size_t k = hex_decode(d, sizeof d, unquote(f[idx]));
+			size_t k = hex_decode(d, sizeof d, hx);
 			if (k) {
 				S.rx += k;
 				buf_put(&S.down, d, k);
-				INF("rx %zu bytes from modem socket", k);
+				if (cfg.at_log >= 1)
+					INF("rx %zu bytes from socket", k);
+				if (cfg.at_log >= 2)
+					INF("rx hex: %s", hx);
 			}
 		}
 		return 1;
@@ -606,9 +631,8 @@ static int urc(const char *l)
 		const char *p = l + strlen(cfg.recv_pfx);
 		const char *c = strrchr(p, ',');
 		int n = atoi(c ? c + 1 : p);
-		if (n > 0) {
+		if (n > 0)
 			at_raw((size_t)n, deliver, NULL);
-		}
 		return 1;
 	}
 
@@ -619,28 +643,30 @@ static int urc(const char *l)
 
 	if (cfg.open_urc[0] && !strncmp(l, cfg.open_urc, strlen(cfg.open_urc))) {
 		const char *c = strrchr(l, ',');
-		if (!c || atoi(c + 1) == 0) {
+		if (!c || atoi(c + 1) == 0)
 			S.sock_up = 1;
-		} else {
+		else
 			link_down("socket open rejected");
-		}
 		return 1;
 	}
 
-	if (cfg.closed_urc[0] &&
-		!strncmp(l, cfg.closed_urc, strlen(cfg.closed_urc))) {
+	if (cfg.closed_urc[0] && !strncmp(l, cfg.closed_urc, strlen(cfg.closed_urc))) {
 		link_down("closed by peer/network");
 		return 1;
 	}
 
-	/* +CEREG:<stat> URC (n=1) and +CEREG:<n>,<stat> query response */
+	/* +CEREG:<stat> URC (n=1) and +CEREG:<n>,<stat> query response.
+	 * Log only on change, otherwise the 2 s polling floods the log. */
 	if (cfg.reg_pfx[0] && !strncmp(l, cfg.reg_pfx, strlen(cfg.reg_pfx))) {
 		char b[64];
 		snprintf(b, sizeof b, "%s", l + strlen(cfg.reg_pfx));
 		char *f[4] = {0};
 		int nf = split_csv(b, f, 4);
 		if (nf > 0) {
-			S.reg = atoi(f[nf > 1 ? 1 : 0]);
+			int r = atoi(f[nf > 1 ? 1 : 0]);
+			if (r != S.reg)
+				INF("registration: %d -> %d", S.reg, r);
+			S.reg = r;
 		}
 		return 1;
 	}

@@ -19,6 +19,7 @@
 #define AT_RESP_MAX 128
 #define AT_LINE_MAX 4096
 #define PROBE_MAX 48
+#define AT_LOG_LINES 12   /* max response body lines logged per command */
 
 struct buf {
 	uint8_t d[BUF_SZ];
@@ -57,7 +58,7 @@ struct cfg {
 	int reset_low, reset_ms, boot_ms;
 	char reset_cmd[160];
 	char profile[32];
-	int sock_id, chunk, poll_ms, allow_at, pdp_cid;
+	int sock_id, chunk, poll_ms, allow_at, pdp_cid, at_log;
 
 	/* link section (writable from LuCI via ubus config_set) */
 	char apn[64], user[32], pass[32];
