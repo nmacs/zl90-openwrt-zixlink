@@ -1,0 +1,19 @@
+#!/bin/sh
+# Wire the SMS command engine into modemd without overwriting operator settings.
+
+uci -q get modemd.globals >/dev/null || exit 0
+
+[ -n "$(uci -q get modemd.globals.sms_handler)" ] || \
+	uci set modemd.globals.sms_handler='/usr/libexec/modemd/sms-commands'
+
+[ -n "$(uci -q get modemd.globals.sms_ctrl_enable)" ]    || uci set modemd.globals.sms_ctrl_enable='1'
+[ -n "$(uci -q get modemd.globals.sms_ctrl_reply)" ]     || uci set modemd.globals.sms_ctrl_reply='1'
+[ -n "$(uci -q get modemd.globals.sms_ctrl_bootstrap)" ] || uci set modemd.globals.sms_ctrl_bootstrap='1'
+[ -n "$(uci -q get modemd.globals.sms_ctrl_lang)" ]      || uci set modemd.globals.sms_ctrl_lang='en'
+
+uci -q get modemd.globals.sms_ctrl_allow  >/dev/null || uci set modemd.globals.sms_ctrl_allow=''
+uci -q get modemd.globals.sms_ctrl_pin    >/dev/null || uci set modemd.globals.sms_ctrl_pin=''
+uci -q get modemd.globals.sms_ctrl_prefix >/dev/null || uci set modemd.globals.sms_ctrl_prefix=''
+
+uci commit modemd
+exit 0

@@ -1,0 +1,6 @@
+#!/bin/sh
+# JSON на stdin: {"id":N,"from":"+7...","text":"...","ts":"...","sim":"sim1"}
+read -r json
+logger -t modemd-sms "$json"
+
+exit 0

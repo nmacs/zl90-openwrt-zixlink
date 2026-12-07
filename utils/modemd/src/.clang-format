@@ -1,0 +1,39 @@
+BasedOnStyle: LLVM
+
+# --- Автоматически добавлять фигурные скобки в if/for/while/do ---
+# (требует clang-format >= 15)
+InsertBraces: true
+
+SeparateDefinitionBlocks: Always
+
+# --- Расстановка фигурных скобок ---
+BreakBeforeBraces: Custom
+BraceWrapping:
+  # Функции: скобка на новой строке
+  AfterFunction: true
+  # Управляющие конструкции: скобка на той же строке
+  AfterControlStatement: Never
+  # Остальные конструкции — по стилю LLVM (на той же строке)
+  AfterClass: false
+  AfterStruct: false
+  AfterUnion: false
+  AfterEnum: false
+  AfterNamespace: false
+  AfterExternBlock: false
+  BeforeCatch: false
+  BeforeElse: false
+  BeforeLambdaBody: false
+  SplitEmptyFunction: true
+  SplitEmptyRecord: true
+  SplitEmptyNamespace: true
+
+# --- Не схлопывать короткие конструкции в одну строку ---
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortFunctionsOnASingleLine: None
+
+# --- Отступы табами ---
+UseTab: Always
+IndentWidth: 4
+TabWidth: 4

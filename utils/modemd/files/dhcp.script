@@ -1,0 +1,19 @@
+#!/bin/sh
+[ -n "$1" ] || exit 1
+IF="${interface:-lte0}"
+METRIC="${MODEMD_METRIC:-100}"
+case "$1" in
+  deconfig) ifconfig "$IF" 0.0.0.0 2>/dev/null; ip link set dev "$IF" up ;;
+  bound|renew)
+	ifconfig "$IF" "$ip" netmask "${mask:-255.255.255.0}" up
+	ip route del default dev "$IF" 2>/dev/null
+	for r in $router; do
+		ip route add default via "$r" dev "$IF" metric "$METRIC" 2>/dev/null && break
+	done
+	mkdir -p /tmp/modemd; : > /tmp/modemd/resolv.conf
+	for d in $dns; do echo "nameserver $d" >> /tmp/modemd/resolv.conf; done
+	logger -t modemd-dhcp "$IF: $ip/$mask gw $router metric $METRIC"
+	;;
+  leasefail|nak) logger -t modemd-dhcp "$IF: $1 $message" ;;
+esac
+exit 0

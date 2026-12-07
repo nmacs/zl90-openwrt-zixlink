@@ -1,0 +1,670 @@
+#!/bin/sh
+# modemd SMS remote control.
+# Called by modemd (option sms_handler) with one JSON line on stdin:
+#   {"id":N,"from":"+7916...","text":"...","ts":"...","sim":"sim1"}
+#
+# Manual test (no SMS is sent, no config is applied):
+#   echo '{"from":"+79161234567","text":"cfg 1 internet.mts.ru mts mts 1234"}' \
+#     | MODEMD_SMS_DRYRUN=1 /usr/libexec/modemd/sms-commands
+#
+# UCI (modemd.globals):
+#   sms_ctrl_enable    0|1   master switch
+#   sms_ctrl_reply     0|1   answer the sender
+#   sms_ctrl_allow     list  numbers allowed to run control commands
+#   sms_ctrl_pin       str   shared secret, sent before the command
+#   sms_ctrl_prefix    str   required prefix, e.g. "router"
+#   sms_ctrl_bootstrap 0|1   allow "cfg" from anyone while no SIM has an APN
+#   sms_ctrl_lang      en|ru
+
+. /usr/share/libubox/jshn.sh
+. /lib/functions.sh
+
+MD=/usr/sbin/modemd
+LOG=/tmp/modemd/sms-commands.log
+RLDIR=/tmp/modemd/sms-rl
+DRY="${MODEMD_SMS_DRYRUN:-0}"
+SEP=$(printf '\037')
+
+mkdir -p /tmp/modemd "$RLDIR" 2>/dev/null
+
+# ------------------------------------------------------------------ helpers
+
+digits() { printf '%s' "$1" | tr -cd '0-9'; }
+last10() { printf '%s' "$1" | tr -cd '0-9' | sed 's/.*\([0-9]\{10\}\)$/\1/'; }
+lower()  { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+trim()   { printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+
+oper_clean() {
+	local raw="$1" out=""
+	case "$raw" in
+	*'+COPS:'*)
+		out="$(printf '%s' "$raw" | sed -n 's/.*+COPS:[^,]*,[^,]*,"\([^"]*\)".*/\1/p' | head -n1)"
+		[ -n "$out" ] || out="$(printf '%s' "$raw" | sed -n 's/.*+COPS:[^,]*,[^,]*,\([^,]*\).*/\1/p' | head -n1)"
+		;;
+	*)
+		out="$(printf '%s' "$raw" | head -n1)"
+		;;
+	esac
+	printf '%s' "${out:-?}"
+}
+
+L() {
+	case "$lang:$1" in
+	ru:unknown)    printf 'Неизвестная команда. Отправьте help.' ;;
+	*:unknown)     printf 'Unknown command. Send help.' ;;
+	ru:denied)     printf 'Отказано: номер не в списке разрешённых.' ;;
+	*:denied)      printf 'Denied: number is not in the allow list.' ;;
+	ru:pin)        printf 'Отказано: неверный PIN команды.' ;;
+	*:pin)         printf 'Denied: wrong command PIN.' ;;
+	ru:rate)       printf 'Слишком часто. Повторите через несколько секунд.' ;;
+	*:rate)        printf 'Too fast. Retry in a few seconds.' ;;
+	ru:fail)       printf 'Демон модема недоступен.' ;;
+	*:fail)        printf 'Modem daemon is not reachable.' ;;
+	ru:badsim)     printf 'Неизвестная SIM. Отправьте sim для списка.' ;;
+	*:badsim)      printf 'Unknown SIM. Send sim to list slots.' ;;
+	ru:switched)   printf 'Переключаю SIM, связь прервётся на ~30 с.' ;;
+	*:switched)    printf 'Switching SIM, link drops for ~30 s.' ;;
+	ru:redial)     printf 'Переподключение запущено.' ;;
+	*:redial)      printf 'Re-dial started.' ;;
+	ru:reset)      printf 'Сброс модема запущен.' ;;
+	*:reset)       printf 'Modem reset started.' ;;
+	ru:reboot)     printf 'Роутер перезагружается через 3 с.' ;;
+	*:reboot)      printf 'Router reboots in 3 s.' ;;
+	ru:help)       printf 'Команды: status, signal, ip, traffic, sim, sim <n>, cfg, cfg?, redial, reset, reboot' ;;
+	*:help)        printf 'Commands: status, signal, ip, traffic, sim, sim <n>, cfg, cfg?, redial, reset, reboot' ;;
+	ru:cfgusage)   printf 'Формат: cfg 1 <apn> [логин] [пароль] [pin] 2 <apn> ... или cfg 1 apn=... user=... pass=... pin=...' ;;
+	*:cfgusage)    printf 'Usage: cfg 1 <apn> [user] [pass] [pin] 2 <apn> ... or cfg 1 apn=... user=... pass=... pin=...' ;;
+	ru:cfgbad)     printf 'Ошибка в поле %s: недопустимое значение.' ;;
+	*:cfgbad)      printf 'Invalid value for field %s.' ;;
+	ru:cfgno)      printf 'Не указано ни одного поля. Отправьте cfg? для справки.' ;;
+	*:cfgno)       printf 'Nothing to set. Send cfg? for help.' ;;
+	ru:cfgapplied) printf 'Применено. Переподключаюсь.' ;;
+	*:cfgapplied)  printf 'Applied. Reconnecting.' ;;
+	ru:cfgboot)    printf 'Первичная настройка разрешена: APN не задан.' ;;
+	*:cfgboot)     printf 'Bootstrap allowed: no APN configured.' ;;
+	ru:state_off)      printf 'выключен' ;;
+	*:state_off)       printf 'off' ;;
+	ru:state_online)   printf 'в сети' ;;
+	*:state_online)    printf 'online' ;;
+	ru:state_wait)     printf 'подключение' ;;
+	*:state_wait)      printf 'connecting' ;;
+	ru:state_backoff)  printf 'пауза' ;;
+	*:state_backoff)   printf 'backoff' ;;
+	esac
+}
+
+send_reply() {
+	[ -n "$1" ] || return 0
+	if [ "$DRY" = 1 ]; then
+		printf '%s\n' "$1"
+		return 0
+	fi
+	[ "$reply_on" = 1 ] || return 0
+	json_init
+	json_add_string cmd sms_send
+	json_add_string to "$from"
+	json_add_string text "$1"
+	local req
+	req="$(json_dump)"
+	json_cleanup
+	printf '%s\n' "$req" | "$MD" -C - >/dev/null 2>&1
+}
+
+log_entry() {
+	json_init
+	json_add_string ts "$(date '+%Y-%m-%d %H:%M:%S')"
+	json_add_string from "$from"
+	json_add_string command "$cmdline"
+	json_add_string result "$3"
+	json_add_string reply "$4"
+	json_add_int ok "$1"
+	json_add_int dry "$DRY"
+	local line
+	line="$(json_dump)"
+	json_cleanup
+	printf '%s\n' "$line" >> "$LOG" 2>/dev/null
+	[ -f "$LOG" ] && tail -n 200 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG" 2>/dev/null
+}
+
+finish() {
+	log_entry "$1" "$cmdline" "$2" "$3"
+	send_reply "$3"
+	exit 0
+}
+
+# Quote-aware tokenizer: emits tokens joined by \037.
+tokenize() {
+	printf '%s' "$1" | tr '\n\r\t' '   ' | tr -d '\000-\010\013\014\016-\037' | awk '
+	{
+		s = $0; out = ""; n = 0; SEP = sprintf("%c", 31);
+		while (length(s) > 0) {
+			while (substr(s,1,1) == " ") s = substr(s,2);
+			if (length(s) == 0) break;
+			t = ""; inq = 0;
+			while (length(s) > 0) {
+				c = substr(s,1,1); s = substr(s,2);
+				if (c == "\"") { inq = !inq; continue; }
+				if (c == " " && !inq) break;
+				t = t c;
+			}
+			out = out (n++ ? SEP : "") t;
+		}
+		print out;
+	}'
+}
+
+# -------------------------------------------------------------------- input
+
+payload=""
+IFS= read -r payload || exit 0
+[ -n "$payload" ] || exit 0
+
+json_load "$payload" >/dev/null 2>&1 || exit 0
+json_get_var from from
+json_get_var text text
+json_cleanup
+
+[ -n "$from" ] || from="unknown"
+text="$(trim "$text")"
+[ -n "$text" ] || exit 0
+
+if [ "$DRY" != 1 ] && [ -x /etc/modemd/sms-received ]; then
+	printf '%s\n' "$payload" | /etc/modemd/sms-received >/dev/null 2>&1 &
+fi
+
+config_load modemd 2>/dev/null || exit 0
+config_get_bool enable    globals sms_ctrl_enable    1
+config_get_bool reply_on  globals sms_ctrl_reply     1
+config_get_bool bootstrap globals sms_ctrl_bootstrap 1
+config_get pin     globals sms_ctrl_pin
+config_get prefix  globals sms_ctrl_prefix
+config_get lang    globals sms_ctrl_lang
+config_get allow   globals sms_ctrl_allow
+[ -n "$lang" ] || lang=en
+[ "$enable" = 1 ] || exit 0
+
+SIMS=""
+collect_sim() { SIMS="$SIMS $1"; }
+config_foreach collect_sim sim
+SIMS="$(trim "$SIMS")"
+[ -n "$SIMS" ] || exit 0
+
+# --------------------------------------------------------------------- gate
+
+sd="$(last10 "$from")"
+[ -n "$sd" ] || sd="0"
+
+has_allow=0
+allowed=0
+for a in $allow; do
+	[ -n "$a" ] || continue
+	has_allow=1
+	[ "$(last10 "$a")" = "$sd" ] && allowed=1
+done
+
+body="$text"
+if [ -n "$prefix" ]; then
+	pl=${#prefix}
+	head="$(printf '%s' "$body" | cut -c1-"$pl")"
+	[ "$(lower "$head")" = "$(lower "$prefix")" ] || exit 0
+	body="$(trim "$(printf '%s' "$body" | cut -c$((pl + 1))-)")"
+fi
+
+cmdline="$body"
+PIN_OK=0
+if [ -n "$pin" ]; then
+	first="${body%% *}"
+	[ "$first" = "$pin" ] || finish 0 "pin" "$(L pin)"
+	PIN_OK=1
+	body="$(trim "${body#"$first"}")"
+	cmdline="$body"
+fi
+[ -n "$body" ] || exit 0
+
+if [ "$DRY" != 1 ]; then
+	now=$(date +%s)
+	stamp="$RLDIR/$sd"
+	last=0
+	[ -f "$stamp" ] && last="$(cat "$stamp" 2>/dev/null)"
+	case "$last" in ''|*[!0-9]*) last=0 ;; esac
+	[ $((now - last)) -lt 4 ] && finish 0 "rate" "$(L rate)"
+	printf '%s\n' "$now" > "$stamp" 2>/dev/null
+fi
+
+word="$(lower "$(printf '%s' "$body" | awk '{ print $1 }')")"
+arg="$(trim "$(printf '%s' "$body" | sed 's/^[^[:space:]]*[[:space:]]*//')")"
+
+# "cfg?" / "status?" / "sim?" -> word=cfg, arg=?
+case "$word" in
+*\?)
+	word="$(printf '%s' "$word" | tr -d '?')"
+	[ -n "$arg" ] || arg='?'
+	;;
+esac
+
+# --------------------------------------------------------------- validators
+
+v_apn()  { [ "$1" = "-" ] && return 0; printf '%s' "$1" | grep -qE '^[A-Za-z0-9._-]{1,96}$'; }
+v_pin()  { [ "$1" = "-" ] && return 0; printf '%s' "$1" | grep -qE '^[0-9]{4,8}$'; }
+v_int()  { [ "$1" = "-" ] && return 0; printf '%s' "$1" | grep -qE '^[0-9]{1,5}$'; }
+v_oper() { [ "$1" = "-" ] && return 0; printf '%s' "$1" | grep -qE '^[0-9]{5,6}$'; }
+v_str()  { [ "$1" = "-" ] && return 0; [ ${#1} -le 64 ] && ! printf '%s' "$1" | grep -qE '[[:cntrl:]]'; }
+v_name() { [ "$1" = "-" ] && return 0; [ ${#1} -le 60 ] && ! printf '%s' "$1" | grep -qE '[[:cntrl:]]'; }
+
+setf() {
+	if [ "$3" = "-" ]; then
+		uci -q delete "modemd.$1.$2"
+	else
+		uci set "modemd.$1.$2=$3"
+	fi
+}
+
+uniq_add() {
+	case " $1 " in *" $2 "*) printf '%s' "$1" ;; *) printf '%s' "$(trim "$1 $2")" ;; esac
+}
+
+slot_secs() {
+	case "$1" in
+		both|all|'*') printf '%s' "$SIMS" ;;
+		1|2|3|4)      printf 'sim%s' "$1" ;;
+		s1|s2|s3|s4)  printf 'sim%s' "$(printf '%s' "$1" | tr -d 's')" ;;
+		sim1|sim2|sim3|sim4) printf '%s' "$1" ;;
+		*) return 1 ;;
+	esac
+}
+
+# ------------------------------------------------------------- cfg: show
+
+cfg_show() {
+	local out="" s a u p n pr en au
+	for s in $SIMS; do
+		config_get a  "$s" apn
+		config_get u  "$s" username
+		config_get p  "$s" password
+		config_get au "$s" auth
+		config_get n  "$s" pin
+		config_get pr "$s" priority
+		config_get en "$s" enabled 1
+		out="$out${s#sim}: ${a:-no-apn}"
+		[ -n "$u" ] && out="$out u=$u"
+		[ -n "$p" ] && out="$out p=*"
+		out="$out auth=${au:-none}"
+		[ -n "$n" ] && out="$out pin=*"
+		out="$out prio=${pr:-100} en=$en
+"
+	done
+	printf '%s' "$(printf '%s' "$out" | sed '/^$/d')"
+}
+
+# -------------------------------------------------------------- cfg: apply
+
+cfg_apply() {
+	local raw="$1"
+	local toks oldifs
+	toks="$(tokenize "$raw")"
+	[ -n "$toks" ] || { printf 'ERR|%s' "$(L cfgno)"; return 1; }
+
+	oldifs=$IFS
+	IFS=$SEP
+	set -f
+	# shellcheck disable=SC2086
+	set -- $toks
+	set +f
+	IFS=$oldifs
+
+	local secs="sim1" touched="" apn_touched="" pos=0
+	local t k v s target
+
+	while [ $# -gt 0 ]; do
+		t="$1"; shift
+
+		if target="$(slot_secs "$(lower "$t")")"; then
+			secs="$target"
+			pos=0
+			continue
+		fi
+
+		case "$t" in
+			*=*) k="$(lower "${t%%=*}")"; v="${t#*=}" ;;
+			*)
+				case "$pos" in
+					0) k=apn ;;
+					1) k=user ;;
+					2) k=pass ;;
+					3) k=pin ;;
+					*) printf 'ERR|%s' "$(L cfgusage)"; return 1 ;;
+				esac
+				v="$t"
+				pos=$((pos + 1))
+				;;
+		esac
+
+		case "$k" in
+			a|apn)                 k=apn;      v_apn  "$v" || { printf 'ERR|apn';  return 1; } ;;
+			u|user|login|username) k=username; v_str  "$v" || { printf 'ERR|user'; return 1; } ;;
+			p|pass|password)       k=password; v_str  "$v" || { printf 'ERR|pass'; return 1; } ;;
+			pin)                   k=pin;      v_pin  "$v" || { printf 'ERR|pin';  return 1; } ;;
+			auth)                  k=auth
+				case "$(lower "$v")" in
+					none|pap|chap) v="$(lower "$v")" ;;
+					-) v="-" ;;
+					*) printf 'ERR|auth'; return 1 ;;
+				esac ;;
+			prio|priority)         k=priority; v_int  "$v" || { printf 'ERR|prio';   return 1; } ;;
+			metric)                k=metric;   v_int  "$v" || { printf 'ERR|metric'; return 1; } ;;
+			cid)                   k=cid;      v_int  "$v" || { printf 'ERR|cid';    return 1; } ;;
+			oper|operator|plmn)    k=operator; v_oper "$v" || { printf 'ERR|oper';   return 1; } ;;
+			name)                  k=name;     v_name "$v" || { printf 'ERR|name';   return 1; } ;;
+			rat)                   k=rat
+				case "$(lower "$v")" in
+					auto|lte|wcdma|gsm) v="$(lower "$v")" ;;
+					-) v="-" ;;
+					*) printf 'ERR|rat'; return 1 ;;
+				esac ;;
+			iptype)                k=iptype
+				case "$(upper "$v" 2>/dev/null || printf '%s' "$v" | tr 'a-z' 'A-Z')" in
+					IP|IPV6|IPV4V6) v="$(printf '%s' "$v" | tr 'a-z' 'A-Z')" ;;
+					-) v="-" ;;
+					*) printf 'ERR|iptype'; return 1 ;;
+				esac ;;
+			en|enable|enabled)     k=enabled
+				case "$v" in 0|1) : ;; *) printf 'ERR|enable'; return 1 ;; esac ;;
+			*) printf 'ERR|%s' "$k"; return 1 ;;
+		esac
+
+		for s in $secs; do
+			case " $SIMS " in *" $s "*) : ;; *) printf 'ERR|slot %s' "$s"; return 1 ;; esac
+			setf "$s" "$k" "$v"
+			touched="$(uniq_add "$touched" "$s")"
+			[ "$k" = apn ] && [ "$v" != "-" ] && apn_touched="$(uniq_add "$apn_touched" "$s")"
+		done
+	done
+
+	[ -n "$touched" ] || { printf 'ERR|%s' "$(L cfgno)"; return 1; }
+
+	# Post-processing: authentication, auto-enable, first-time priority split.
+	local u p au n_apn=0 s2
+	for s in $touched; do
+		u="$(uci -q get "modemd.$s.username")"
+		p="$(uci -q get "modemd.$s.password")"
+		au="$(uci -q get "modemd.$s.auth")"
+		if [ -n "$u$p" ]; then
+			[ -z "$au" ] || [ "$au" = "none" ] && uci set "modemd.$s.auth=pap"
+		else
+			[ -n "$au" ] && [ "$au" != "none" ] && uci set "modemd.$s.auth=none"
+		fi
+		case " $apn_touched " in
+			*" $s "*)
+				uci set "modemd.$s.enabled=1"
+				[ -z "$(uci -q get "modemd.$s.priority")" ] && {
+					n_apn=$((n_apn + 1))
+					uci set "modemd.$s.priority=$((n_apn * 10))"
+				}
+				;;
+		esac
+	done
+
+	uci commit modemd || { printf 'ERR|commit'; return 1; }
+
+	# Summary (secrets masked).
+	local out="" a uu pp pn aa
+	for s in $touched; do
+		a="$(uci -q get "modemd.$s.apn")"
+		uu="$(uci -q get "modemd.$s.username")"
+		pp="$(uci -q get "modemd.$s.password")"
+		pn="$(uci -q get "modemd.$s.pin")"
+		aa="$(uci -q get "modemd.$s.auth")"
+		out="$out${s#sim}:${a:-none}"
+		[ -n "$uu" ] && out="$out u=$uu"
+		[ -n "$pp" ] && out="$out p=*"
+		out="$out ${aa:-none}"
+		[ -n "$pn" ] && out="$out pin=*"
+		out="$out "
+	done
+	printf 'OK|%s' "$(trim "$out")"
+}
+
+# Wait until the reply leaves the outbox, then reload and restart bring-up.
+apply_background() {
+	[ "$DRY" = 1 ] && return 0
+	local target="$1" i=0 out busy
+	(
+		while [ $i -lt 30 ]; do
+			out="$("$MD" -C sms_outbox 2>/dev/null)"
+			busy=0
+			case "$out" in *'"sending"'*|*'"queued"'*) busy=1 ;; esac
+			[ "$busy" = 0 ] && break
+			sleep 2
+			i=$((i + 1))
+		done
+		sleep 2
+		"$MD" -C reload >/dev/null 2>&1
+		if [ -n "$target" ]; then
+			"$MD" -C "{\"cmd\":\"switch\",\"arg\":\"$target\"}" >/dev/null 2>&1
+		else
+			"$MD" -C reset >/dev/null 2>&1
+		fi
+	) >/dev/null 2>&1 &
+}
+
+# ---------------------------------------------------------- status helpers
+
+md_status() {
+	local st
+	st="$("$MD" -C status 2>/dev/null)"
+	[ -n "$st" ] || return 1
+	json_load "$st" >/dev/null 2>&1 || return 1
+	json_get_var v_state state
+	json_get_var v_sim sim_name
+	json_get_var v_up online_seconds
+	json_get_var v_fails fails
+	json_get_var v_sw switches
+	json_select modem 2>/dev/null && {
+		json_get_var v_rsrp rsrp
+		json_get_var v_rsrq rsrq
+		json_get_var v_sinr sinr
+		json_get_var v_csq csq
+		json_get_var v_oper oper
+		json_get_var v_pdp pdp_ip
+		json_get_var v_temp temp_c
+		json_select .. 2>/dev/null
+	}
+	json_select net 2>/dev/null && {
+		json_get_var v_ip ip
+		json_get_var v_if ifname
+		json_get_var v_rx rx_bytes
+		json_get_var v_tx tx_bytes
+		json_select .. 2>/dev/null
+	}
+	json_cleanup
+	return 0
+}
+
+human_up() {
+	local s="${1:-0}" h m x
+	case "$s" in ''|*[!0-9]*) s=0 ;; esac
+	h=$((s / 3600)); m=$(((s % 3600) / 60)); x=$((s % 60))
+	if [ "$h" -gt 0 ]; then printf '%dh%02dm' "$h" "$m"
+	elif [ "$m" -gt 0 ]; then printf '%dm%02ds' "$m" "$x"
+	else printf '%ds' "$x"; fi
+}
+
+human_bytes() {
+	local b="${1:-0}"
+	case "$b" in ''|*[!0-9]*) b=0 ;; esac
+	if [ "$b" -ge 1073741824 ]; then printf '%d.%dGB' $((b / 1073741824)) $(((b % 1073741824) * 10 / 1073741824))
+	elif [ "$b" -ge 1048576 ]; then printf '%d.%dMB' $((b / 1048576)) $(((b % 1048576) * 10 / 1048576))
+	elif [ "$b" -ge 1024 ]; then printf '%dKB' $((b / 1024))
+	else printf '%dB' "$b"; fi
+}
+
+state_label() {
+	case "$1" in
+	online)       L state_online ;;
+	off|pwr_down) L state_off ;;
+	backoff)      L state_backoff ;;
+	*)            L state_wait ;;
+	esac
+}
+
+# ---------------------------------------------------------------- dispatch
+
+case "$word" in
+help|'?'|помощь|команды)
+	finish 1 "ok" "$(L help)"
+	;;
+
+ping)
+	md_status || finish 0 "daemon" "$(L fail)"
+	finish 1 "ok" "pong $(state_label "$v_state") up $(human_up "$v_up")"
+	;;
+
+status)
+	md_status || finish 0 "daemon" "$(L fail)"
+	finish 1 "ok" "$(state_label "$v_state") | ${v_sim:-?}
+oper $(oper_clean "$v_oper") | RSRP ${v_rsrp:-?}dBm RSRQ ${v_rsrq:-?} SINR ${v_sinr:-?}
+ip ${v_ip:-?} (${v_if:-?}) pdp ${v_pdp:-?}
+up $(human_up "$v_up") fails ${v_fails:-0} sw ${v_sw:-0} t ${v_temp:-?}C"
+	;;
+
+signal|sig|сигнал)
+	md_status || finish 0 "daemon" "$(L fail)"
+	finish 1 "ok" "RSRP ${v_rsrp:-?} dBm
+RSRQ ${v_rsrq:-?} dB
+SINR ${v_sinr:-?} dB
+CSQ ${v_csq:-?}
+$(oper_clean "$v_oper")"
+	;;
+
+ip|addr|адрес)
+	md_status || finish 0 "daemon" "$(L fail)"
+	finish 1 "ok" "${v_if:-?}: ${v_ip:-?}
+pdp: ${v_pdp:-?}
+$(state_label "$v_state")"
+	;;
+
+traffic|трафик)
+	md_status || finish 0 "daemon" "$(L fail)"
+	finish 1 "ok" "rx $(human_bytes "$v_rx")
+tx $(human_bytes "$v_tx")
+up $(human_up "$v_up")"
+	;;
+
+sim|sims|сим|симы)
+	if [ -n "$arg" ]; then
+		[ "$allowed" = 1 ] || [ "$PIN_OK" = 1 ] || finish 0 "denied" "$(L denied)"
+		json_init
+		json_add_string cmd switch
+		json_add_string arg "$arg"
+		req="$(json_dump)"
+		json_cleanup
+		res="$(printf '%s\n' "$req" | "$MD" -C - 2>/dev/null)"
+		case "$res" in
+			*'"ok":true'*) finish 1 "ok" "$(L switched)" ;;
+			*) finish 0 "badsim" "$(L badsim)" ;;
+		esac
+	fi
+	raw="$("$MD" -C sims 2>/dev/null)"
+	[ -n "$raw" ] || finish 0 "daemon" "$(L fail)"
+	n="$(printf '%s' "$raw" | jsonfilter -e '@.sims[*].id' 2>/dev/null | wc -l)"
+	[ "$n" -gt 0 ] || finish 0 "daemon" "$(L fail)"
+	out=""; i=0
+	while [ "$i" -lt "$n" ]; do
+		id="$(printf '%s' "$raw" | jsonfilter -e "@.sims[$i].id" 2>/dev/null)"
+		nm="$(printf '%s' "$raw" | jsonfilter -e "@.sims[$i].name" 2>/dev/null)"
+		ac="$(printf '%s' "$raw" | jsonfilter -e "@.sims[$i].active" 2>/dev/null)"
+		pr="$(printf '%s' "$raw" | jsonfilter -e "@.sims[$i].present" 2>/dev/null)"
+		po="$(printf '%s' "$raw" | jsonfilter -e "@.sims[$i].priority" 2>/dev/null)"
+		mark="-"; { [ "$ac" = 1 ] || [ "$ac" = true ]; } && mark="*"
+		pres="absent"; { [ "$pr" = 1 ] || [ "$pr" = true ]; } && pres="present"
+		out="$out$mark $id $nm prio$po $pres
+"
+		i=$((i + 1))
+	done
+	finish 1 "ok" "$(printf '%s' "$out" | sed '/^$/d')"
+	;;
+
+cfg|config|setup|настройка|конфиг)
+	case "$(lower "$arg")" in
+		''|'?'|show|list|dump)
+			finish 1 "ok" "$(cfg_show)"
+			;;
+	esac
+
+	# Authorisation: allow list, or PIN, or bootstrap while unconfigured.
+	unconf=1
+	for s in $SIMS; do config_get a "$s" apn; [ -n "$a" ] && unconf=0; done
+	boot_ok=0; [ "$bootstrap" = 1 ] && [ "$unconf" = 1 ] && boot_ok=1
+
+	if [ "$has_allow" = 0 ] && [ -z "$pin" ]; then
+			:
+	elif [ "$allowed" != 1 ] && [ -z "$pin" ] && [ "$boot_ok" != 1 ]; then
+			finish 0 denied "$(L denied)"
+	fi
+
+	res="$(cfg_apply "$arg")"
+	case "$res" in
+		OK\|*)
+			summary="${res#OK|}"
+			# Prefer the first configured slot that is present.
+			target=""
+			raw="$("$MD" -C sims 2>/dev/null)"
+			for s in $SIMS; do
+				[ -n "$(uci -q get "modemd.$s.apn")" ] || continue
+				pr="$(printf '%s' "$raw" | jsonfilter -e "@.sims[@.id=\"$s\"].present" 2>/dev/null)"
+				{ [ "$pr" = 1 ] || [ "$pr" = true ] || [ -z "$raw" ]; } && { target="$s"; break; }
+			done
+			msg="$(L cfgapplied) $summary"
+			[ "$boot_ok" = 1 ] && [ "$allowed" != 1 ] && msg="$msg
+$(L cfgboot)"
+			log_entry 1 "$cmdline" "ok" "$msg"
+			send_reply "$msg"
+			apply_background "$target"
+			exit 0
+			;;
+		ERR\|*)
+			uci revert modemd >/dev/null 2>&1
+			f="${res#ERR|}"
+			case "$f" in
+				apn|user|pass|pin|auth|prio|metric|cid|oper|name|rat|iptype|enable)
+					msg="$(L cfgbad "$f")" ;;
+				*) msg="$f" ;;
+			esac
+			finish 0 "cfg:$f" "$msg"
+			;;
+		*)
+			uci revert modemd >/dev/null 2>&1
+			finish 0 "cfg" "$(L cfgusage)"
+			;;
+	esac
+	;;
+
+redial|reconnect|переподключить)
+	[ "$allowed" = 1 ] || [ "$PIN_OK" = 1 ] || finish 0 "denied" "$(L denied)"
+	res="$("$MD" -C redial 2>/dev/null)"
+	case "$res" in
+		*'"ok":true'*) finish 1 "ok" "$(L redial)" ;;
+		*) finish 0 "daemon" "$(L fail)" ;;
+	esac
+	;;
+
+reset|сброс)
+	[ "$allowed" = 1 ] || [ "$PIN_OK" = 1 ] || finish 0 "denied" "$(L denied)"
+	res="$("$MD" -C reset 2>/dev/null)"
+	case "$res" in
+		*'"ok":true'*) finish 1 "ok" "$(L reset)" ;;
+		*) finish 0 "daemon" "$(L fail)" ;;
+	esac
+	;;
+
+reboot|перезагрузка)
+	[ "$allowed" = 1 ] || [ "$PIN_OK" = 1 ] || finish 0 "denied" "$(L denied)"
+	log_entry 1 "$cmdline" "ok" "$(L reboot)"
+	send_reply "$(L reboot)"
+	[ "$DRY" = 1 ] && exit 0
+	( sleep 3; /sbin/reboot ) >/dev/null 2>&1 &
+	exit 0
+	;;
+esac
+
+finish 0 "unknown" "$(L unknown)"
